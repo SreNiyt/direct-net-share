@@ -1,0 +1,73 @@
+package shinil.direct_share;
+
+import java.io.BufferedReader;
+import java.io.DataOutputStream;
+import java.io.InputStreamReader;
+
+/** All root work goes through one su session per call. */
+final class RootNat {
+
+    private RootNat() {}
+
+    static String run(String script) throws Exception {
+        Process p = new ProcessBuilder("su").redirectErrorStream(true).start();
+        DataOutputStream os = new DataOutputStream(p.getOutputStream());
+        os.write((script + "\nexit\n").getBytes("UTF-8"));
+        os.flush();
+        os.close();
+
+        StringBuilder out = new StringBuilder();
+        BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), "UTF-8"));
+        String line;
+        while ((line = r.readLine()) != null) {
+            out.append(line).append('\n');
+        }
+        r.close();
+        p.waitFor();
+        return out.toString();
+    }
+
+    /** Returns the current ip_forward value ("0" or "1"), or null if unreadable. */
+    static String readForward() throws Exception {
+        String v = run("cat /proc/sys/net/ipv4/ip_forward").trim();
+        return v.matches("[01]") ? v : null;
+    }
+
+    static boolean enable(String subnet) throws Exception {
+        String out = run(enableScript(subnet));
+        return !out.contains("FAIL:");
+    }
+
+    static void disable(String subnet, String prevForward) throws Exception {
+        run(disableScript(subnet, prevForward));
+    }
+
+    private static String enableScript(String s) {
+        return "echo 1 > /proc/sys/net/ipv4/ip_forward || echo FAIL:forward\n"
+                + removeRules(s)
+                + "iptables -t nat -A POSTROUTING -s " + s + " -j MASQUERADE || echo FAIL:nat\n"
+                + "iptables -I FORWARD 1 -s " + s + " -j ACCEPT || echo FAIL:fwd-out\n"
+                + "iptables -I FORWARD 2 -d " + s
+                + " -m state --state RELATED,ESTABLISHED -j ACCEPT || echo FAIL:fwd-in\n"
+                // optional: avoids stalls when the upstream MTU is smaller than the Wi-Fi Direct MTU
+                + "iptables -t mangle -I FORWARD 1 -s " + s
+                + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null\n";
+    }
+
+    private static String disableScript(String s, String prevForward) {
+        String restore = prevForward != null
+                ? "echo " + prevForward + " > /proc/sys/net/ipv4/ip_forward 2>/dev/null\n"
+                : "";
+        return removeRules(s) + restore;
+    }
+
+    /** Deletes one copy of each rule we add, so re-running never duplicates them. */
+    private static String removeRules(String s) {
+        return "iptables -t nat -D POSTROUTING -s " + s + " -j MASQUERADE 2>/dev/null\n"
+                + "iptables -D FORWARD -s " + s + " -j ACCEPT 2>/dev/null\n"
+                + "iptables -D FORWARD -d " + s
+                + " -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null\n"
+                + "iptables -t mangle -D FORWARD -s " + s
+                + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null\n";
+    }
+}

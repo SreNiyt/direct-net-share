@@ -10,9 +10,4 @@ Requirements
 - Launch the app in the host device.
 - Connect to the host device using the `ssid` and `password` displayed in the app.
 - No need to setup a proxy on the device(s) you wish to connect. The ip is forwarded thanks to the root rights.
-
-Repository overview
--------------------
-
-- Library Project: `direct-share`
-- Sample Project: `app`
+- note: this is fully vibecoded
