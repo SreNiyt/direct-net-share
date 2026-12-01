@@ -11,6 +11,7 @@ import android.content.IntentFilter;
 import android.net.wifi.WifiManager;
 import android.net.wifi.p2p.WifiP2pGroup;
 import android.net.wifi.p2p.WifiP2pManager;
+import android.provider.Settings;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -35,6 +36,7 @@ public class ShareService extends Service {
     private static final int NOTIFICATION_ID = 1;
     private static final int MAX_GROUP_POLLS = 40;
     private static final long POLL_DELAY_MS = 500;
+    private int prevSleepPolicy = -1;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WifiManager wifiManager;
@@ -111,6 +113,18 @@ public class ShareService extends Service {
             createGroup();
         }
     }
+
+    private void setSleepPolicyNever() {
+        try {
+            prevSleepPolicy = Settings.System.getInt(getContentResolver(),
+                    Settings.System.WIFI_SLEEP_POLICY, Settings.System.WIFI_SLEEP_POLICY_DEFAULT);
+            Settings.System.putInt(getContentResolver(),
+                    Settings.System.WIFI_SLEEP_POLICY, Settings.System.WIFI_SLEEP_POLICY_NEVER);
+        } catch (Exception ignored) {
+            // not granted or unsupported; sharing still works, just may drop with screen off
+        }
+    }
+
 
     private void createGroup() {
         // Remove any stale group first, so createGroup doesn't fail with BUSY.
@@ -244,6 +258,16 @@ public class ShareService extends Service {
                 });
             }
         }).start();
+    }
+
+    private void restoreSleepPolicy() {
+        if (prevSleepPolicy == -1) return;
+        try {
+            Settings.System.putInt(getContentResolver(),
+                    Settings.System.WIFI_SLEEP_POLICY, prevSleepPolicy);
+        } catch (Exception ignored) {
+        }
+        prevSleepPolicy = -1;
     }
 
     private void finish(String reason) {
