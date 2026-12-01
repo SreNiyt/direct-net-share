@@ -49,6 +49,10 @@ final class RootNat {
                 + "iptables -I FORWARD 1 -s " + s + " -j ACCEPT || echo FAIL:fwd-out\n"
                 + "iptables -I FORWARD 2 -d " + s
                 + " -m state --state RELATED,ESTABLISHED -j ACCEPT || echo FAIL:fwd-in\n"
+                + "iptables -t nat -A PREROUTING -s " + s
+                + " -p udp --dport 53 -j DNAT --to-destination 8.8.8.8:53 || echo FAIL:dns\n"
+                + "iptables -t nat -A PREROUTING -s " + s
+                + " -p tcp --dport 53 -j DNAT --to-destination 8.8.8.8:53 2>/dev/null\n"
                 // optional: avoids stalls when the upstream MTU is smaller than the Wi-Fi Direct MTU
                 + "iptables -t mangle -I FORWARD 1 -s " + s
                 + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null\n";
@@ -67,6 +71,10 @@ final class RootNat {
                 + "iptables -D FORWARD -s " + s + " -j ACCEPT 2>/dev/null\n"
                 + "iptables -D FORWARD -d " + s
                 + " -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null\n"
+                + "iptables -t nat -D PREROUTING -s " + s
+                + " -p udp --dport 53 -j DNAT --to-destination 8.8.8.8:53 2>/dev/null\n"
+                + "iptables -t nat -D PREROUTING -s " + s
+                + " -p tcp --dport 53 -j DNAT --to-destination 8.8.8.8:53 2>/dev/null\n"
                 + "iptables -t mangle -D FORWARD -s " + s
                 + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null\n";
     }
