@@ -35,8 +35,8 @@ final class RootNat {
         return v.matches("[01]") ? v : null;
     }
 
-    static boolean enable(String subnet) throws Exception {
-        String out = run(enableScript(subnet));
+    static boolean enable(String subnet, String dnsTarget) throws Exception {
+        String out = run(enableScript(subnet, dnsTarget));
         return !out.contains("FAIL:");
     }
 
@@ -44,7 +44,9 @@ final class RootNat {
         run(disableScript(subnet, prevForward));
     }
 
-    private static String enableScript(String s) {
+    private static final String DNS_CHAIN = "DIRECTNET_DNS";
+
+    private static String enableScript(String s, String dns) {
         return "echo 1 > /proc/sys/net/ipv4/ip_forward || echo FAIL:forward\n"
                 + removeRules(s)
                 // forwarding: client to internet first, then replies back to clients
@@ -53,11 +55,14 @@ final class RootNat {
                 + " -m state --state RELATED,ESTABLISHED -j ACCEPT || echo FAIL:fwd-in\n"
                 // NAT: client source addresses become the host's upstream address
                 + "iptables -t nat -A POSTROUTING -s " + s + " -j MASQUERADE || echo FAIL:nat\n"
-                // DNS: UDP for normal lookups, TCP for large answers
-                + "iptables -t nat -A PREROUTING -s " + s
-                + " -p udp --dport 53 -j DNAT --to-destination " + DNS_TARGET + " || echo FAIL:dns-udp\n"
-                + "iptables -t nat -A PREROUTING -s " + s
-                + " -p tcp --dport 53 -j DNAT --to-destination " + DNS_TARGET + " 2>/dev/null\n"
+                // DNS: a dedicated chain holds the redirects, so a new server replaces the old one cleanly
+                + "iptables -t nat -N " + DNS_CHAIN + " 2>/dev/null\n"
+                + "iptables -t nat -F " + DNS_CHAIN + " || echo FAIL:dns-chain\n"
+                + "iptables -t nat -A " + DNS_CHAIN + " -p udp --dport 53 -j DNAT --to-destination " + dns
+                + " || echo FAIL:dns-udp\n"
+                + "iptables -t nat -A " + DNS_CHAIN + " -p tcp --dport 53 -j DNAT --to-destination " + dns
+                + " 2>/dev/null\n"
+                + "iptables -t nat -I PREROUTING 1 -s " + s + " -j " + DNS_CHAIN + " || echo FAIL:dns-jump\n"
                 // MSS clamp in both directions; skipped silently if the kernel lacks TCPMSS
                 + "iptables -t mangle -I FORWARD 1 -s " + s
                 + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null\n"
@@ -72,13 +77,14 @@ final class RootNat {
         return removeRules(s) + restore;
     }
 
-    /** Removes every copy of each rule we add, so crashes or restarts never leave duplicates. */
+    /** Removes every copy of each rule we add. The jump must go before the chain can be deleted. */
     private static String removeRules(String s) {
-        return loopDelete("nat", "POSTROUTING", "-s " + s + " -j MASQUERADE")
+        return loopDelete("nat", "PREROUTING", "-s " + s + " -j " + DNS_CHAIN)
+                + "iptables -t nat -F " + DNS_CHAIN + " 2>/dev/null\n"
+                + "iptables -t nat -X " + DNS_CHAIN + " 2>/dev/null\n"
+                + loopDelete("nat", "POSTROUTING", "-s " + s + " -j MASQUERADE")
                 + loopDelete("filter", "FORWARD", "-s " + s + " -j ACCEPT")
                 + loopDelete("filter", "FORWARD", "-d " + s + " -m state --state RELATED,ESTABLISHED -j ACCEPT")
-                + loopDelete("nat", "PREROUTING", "-s " + s + " -p udp --dport 53 -j DNAT --to-destination " + DNS_TARGET)
-                + loopDelete("nat", "PREROUTING", "-s " + s + " -p tcp --dport 53 -j DNAT --to-destination " + DNS_TARGET)
                 + loopDelete("mangle", "FORWARD", "-s " + s + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu")
                 + loopDelete("mangle", "FORWARD", "-d " + s + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu");
     }

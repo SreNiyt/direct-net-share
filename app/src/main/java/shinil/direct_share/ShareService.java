@@ -8,7 +8,6 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.content.SharedPreferences;
 import android.net.wifi.WifiManager;
 import android.net.wifi.p2p.WifiP2pGroup;
 import android.net.wifi.p2p.WifiP2pManager;
@@ -28,25 +27,19 @@ public class ShareService extends Service {
     public static final String ACTION_START = "shinil.direct_share.START";
     public static final String ACTION_STOP = "shinil.direct_share.STOP";
     public static final String ACTION_STATUS = "shinil.direct_share.STATUS";
+    public static final String EXTRA_STATUS = "status";
+    public static final String EXTRA_RUNNING = "running";
 
-    // Read by MainActivity. Written on the main thread.
+    public static final String DNS_PREFS = "dns";
+    public static final String KEY_DNS = "server";
+    public static final String DEFAULT_DNS = "8.8.8.8";
+
     static volatile boolean sRunning = false;
-    static volatile String sState = "Off";
-    static volatile String sSsid = "";
-    static volatile String sPass = "";
-    static volatile int sClients = 0;
-
-    private static final String PREFS = "share_state";
-    private static final String KEY_FWD = "prev_forward";
-    private static final String KEY_SLEEP = "prev_sleep";
-
-    // Serializes root commands so Stop can't race with a Start still setting up.
-    private static final Object ROOT_LOCK = new Object();
+    static volatile String sStatus = "Off";
 
     private static final int NOTIFICATION_ID = 1;
     private static final int MAX_GROUP_POLLS = 40;
     private static final long POLL_DELAY_MS = 500;
-    private static final long CLIENT_REFRESH_MS = 5000;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WifiManager wifiManager;
@@ -55,10 +48,12 @@ public class ShareService extends Service {
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
-    private String subnet;
-    private volatile boolean stopping;
-    private boolean waitingForWifi;
+    private volatile String subnet;
+    private volatile String prevForward;
+    private int prevSleepPolicy = -1;
     private int polls;
+    private boolean stopping;
+    private boolean waitingForWifi;
 
     private final BroadcastReceiver wifiStateReceiver = new BroadcastReceiver() {
         @Override
@@ -71,26 +66,6 @@ public class ShareService extends Service {
         }
     };
 
-    private final Runnable clientRefresh = new Runnable() {
-        @Override
-        public void run() {
-            if (stopping || !sRunning) return;
-            p2pManager.requestGroupInfo(channel, new WifiP2pManager.GroupInfoListener() {
-                @Override
-                public void onGroupInfoAvailable(WifiP2pGroup group) {
-                    if (group != null && group.isGroupOwner()) {
-                        int n = group.getClientList().size();
-                        if (n != sClients) {
-                            sClients = n;
-                            notifyUi();
-                        }
-                    }
-                }
-            });
-            mainHandler.postDelayed(this, CLIENT_REFRESH_MS);
-        }
-    };
-
     @Override
     public void onCreate() {
         super.onCreate();
@@ -99,7 +74,7 @@ public class ShareService extends Service {
         channel = p2pManager.initialize(this, getMainLooper(), new WifiP2pManager.ChannelListener() {
             @Override
             public void onChannelDisconnected() {
-                if (sRunning) stopShare("Wi-Fi Direct channel lost. Start again.");
+                setStatus("Wi-Fi Direct channel lost. Stop and start again.");
             }
         });
         registerReceiver(wifiStateReceiver, new IntentFilter(WifiManager.WIFI_STATE_CHANGED_ACTION));
@@ -131,18 +106,13 @@ public class ShareService extends Service {
     private void startShare() {
         sRunning = true;
         stopping = false;
-        waitingForWifi = false;
-        sSsid = "";
-        sPass = "";
-        sClients = 0;
-
         startForeground(NOTIFICATION_ID, buildNotification("Starting..."));
         acquireLocks();
         setSleepPolicyNever();
 
         if (!wifiManager.isWifiEnabled()) {
             waitingForWifi = true;
-            setState("Enabling Wi-Fi...");
+            setStatus("Enabling Wi-Fi...");
             wifiManager.setWifiEnabled(true);
         } else {
             createGroup();
@@ -166,7 +136,7 @@ public class ShareService extends Service {
 
     private void doCreateGroup() {
         if (stopping) return;
-        setState("Creating Wi-Fi Direct group...");
+        setStatus("Creating Wi-Fi Direct group...");
         p2pManager.createGroup(channel, new WifiP2pManager.ActionListener() {
             @Override
             public void onSuccess() {
@@ -176,7 +146,7 @@ public class ShareService extends Service {
 
             @Override
             public void onFailure(int code) {
-                stopShare("Group creation failed (code " + code + "). Is Wi-Fi on?");
+                stopShare("Group creation failed (code " + code + "). Check that Wi-Fi is on.");
             }
         });
     }
@@ -189,8 +159,7 @@ public class ShareService extends Service {
                 if (group != null && group.isGroupOwner()) {
                     String ip = findGroupOwnerAddress();
                     if (ip != null) {
-                        onGroupReady(group.getNetworkName(), group.getPassphrase(),
-                                ip, group.getClientList().size());
+                        onGroupReady(group.getNetworkName(), group.getPassphrase(), ip);
                         return;
                     }
                 }
@@ -212,27 +181,40 @@ public class ShareService extends Service {
         }, POLL_DELAY_MS);
     }
 
-    private void onGroupReady(final String ssid, final String pass, String ip, int clients) {
-        sSsid = ssid;
-        sPass = pass;
-        sClients = clients;
-        subnet = ip.substring(0, ip.lastIndexOf('.')) + ".0/24";
-        final String sub = subnet;
-        setState("Enabling routing...");
+    private void onGroupReady(final String ssid, final String pass, final String ip) {
+        final String sub = ip.substring(0, ip.lastIndexOf('.')) + ".0/24";
+        subnet = sub;
+        setStatus("Enabling routing...");
+        final String dnsInput = getSharedPreferences(DNS_PREFS, MODE_PRIVATE)
+                .getString(KEY_DNS, DEFAULT_DNS);
 
         new Thread(new Runnable() {
             @Override
             public void run() {
-                final boolean ok = enableRouting(sub);
+                String error = null;
+                String prev = null;
+                try {
+                    prev = RootNat.readForward();
+                    String dnsTarget = resolveDns(dnsInput);
+                    if (dnsTarget == null) {
+                        error = "Invalid or unresolvable DNS: " + dnsInput;
+                    } else if (!RootNat.enable(sub, dnsTarget)) {
+                        error = "Routing setup failed. Check that su is allowed.";
+                    }
+                } catch (Exception e) {
+                    error = "Routing setup failed: " + e.getMessage();
+                }
+                prevForward = prev;
+                final String err = error;
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
                         if (stopping) return;
-                        if (ok) {
-                            setState("Sharing");
-                            mainHandler.postDelayed(clientRefresh, CLIENT_REFRESH_MS);
+                        if (err == null) {
+                            setStatus("Sharing\nSSID: " + ssid + "\nPassword: " + pass
+                                    + "\nDNS: " + dnsInput);
                         } else {
-                            stopShare("Routing setup failed. Check root and su permission.");
+                            stopShare(err);
                         }
                     }
                 });
@@ -240,30 +222,12 @@ public class ShareService extends Service {
         }).start();
     }
 
-    private boolean enableRouting(String sub) {
-        synchronized (ROOT_LOCK) {
-            if (stopping) return false;
-            try {
-                SharedPreferences p = prefs();
-                // Save the original value only once, so a restart after a kill
-                // doesn't overwrite it with our own "1".
-                if (!p.contains(KEY_FWD)) {
-                    String cur = RootNat.readForward();
-                    p.edit().putString(KEY_FWD, cur == null ? "" : cur).apply();
-                }
-                return RootNat.enable(sub);
-            } catch (Exception e) {
-                return false;
-            }
-        }
-    }
-
     private void stopShare(final String reason) {
         if (stopping) return;
         stopping = true;
         waitingForWifi = false;
         mainHandler.removeCallbacksAndMessages(null);
-        setState("Stopping...");
+        setStatus("Stopping...");
 
         p2pManager.removeGroup(channel, new WifiP2pManager.ActionListener() {
             @Override
@@ -276,16 +240,15 @@ public class ShareService extends Service {
         });
 
         final String sub = subnet;
+        final String prev = prevForward;
         new Thread(new Runnable() {
             @Override
             public void run() {
-                synchronized (ROOT_LOCK) {
-                    if (sub != null) {
-                        try {
-                            RootNat.disable(sub, savedForward());
-                        } catch (Exception ignored) {
-                            // nothing more we can do here
-                        }
+                if (sub != null) {
+                    try {
+                        RootNat.disable(sub, prev);
+                    } catch (Exception ignored) {
+                        // nothing more we can do here
                     }
                 }
                 mainHandler.post(new Runnable() {
@@ -300,50 +263,13 @@ public class ShareService extends Service {
 
     private void finish(String reason) {
         restoreSleepPolicy();
-        prefs().edit().clear().apply();
         releaseLocks();
         sRunning = false;
         subnet = null;
-        sSsid = "";
-        sPass = "";
-        sClients = 0;
-        setState(reason == null ? "Off" : reason);
+        prevForward = null;
+        setStatus(reason == null ? "Off" : reason);
         stopForeground(true);
         stopSelf();
-    }
-
-    private String savedForward() {
-        String v = prefs().getString(KEY_FWD, "");
-        return v.length() == 0 ? null : v;
-    }
-
-    private void setSleepPolicyNever() {
-        SharedPreferences p = prefs();
-        try {
-            int cur = Settings.System.getInt(getContentResolver(),
-                    Settings.System.WIFI_SLEEP_POLICY, Settings.System.WIFI_SLEEP_POLICY_DEFAULT);
-            if (!p.contains(KEY_SLEEP)) {
-                p.edit().putInt(KEY_SLEEP, cur).apply();
-            }
-            Settings.System.putInt(getContentResolver(),
-                    Settings.System.WIFI_SLEEP_POLICY, Settings.System.WIFI_SLEEP_POLICY_NEVER);
-        } catch (Exception ignored) {
-            // not granted; sharing still works, but may drop with the screen off
-        }
-    }
-
-    private void restoreSleepPolicy() {
-        SharedPreferences p = prefs();
-        if (!p.contains(KEY_SLEEP)) return;
-        try {
-            Settings.System.putInt(getContentResolver(), Settings.System.WIFI_SLEEP_POLICY,
-                    p.getInt(KEY_SLEEP, Settings.System.WIFI_SLEEP_POLICY_DEFAULT));
-        } catch (Exception ignored) {
-        }
-    }
-
-    private SharedPreferences prefs() {
-        return getSharedPreferences(PREFS, MODE_PRIVATE);
     }
 
     private void acquireLocks() {
@@ -365,7 +291,52 @@ public class ShareService extends Service {
         if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
     }
 
-    /** IPv4 address of the p2p group interface (the phone's gateway for clients). */
+    private void setSleepPolicyNever() {
+        try {
+            prevSleepPolicy = Settings.System.getInt(getContentResolver(),
+                    Settings.System.WIFI_SLEEP_POLICY, Settings.System.WIFI_SLEEP_POLICY_DEFAULT);
+            Settings.System.putInt(getContentResolver(),
+                    Settings.System.WIFI_SLEEP_POLICY, Settings.System.WIFI_SLEEP_POLICY_NEVER);
+        } catch (Exception ignored) {
+            // not granted; sharing still works, but may drop with the screen off
+        }
+    }
+
+    private void restoreSleepPolicy() {
+        if (prevSleepPolicy == -1) return;
+        try {
+            Settings.System.putInt(getContentResolver(),
+                    Settings.System.WIFI_SLEEP_POLICY, prevSleepPolicy);
+        } catch (Exception ignored) {
+        }
+        prevSleepPolicy = -1;
+    }
+
+    /** Accepts "ip", "ip:port" or a hostname. Returns "ip" or "ip:port", or null if invalid. */
+    static String resolveDns(String input) {
+        String host = input;
+        String port = null;
+        int colon = input.lastIndexOf(':');
+        if (colon > 0) {
+            host = input.substring(0, colon);
+            port = input.substring(colon + 1);
+            try {
+                int p = Integer.parseInt(port);
+                if (p < 1 || p > 65535) return null;
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+        if (!host.matches("[A-Za-z0-9.-]+")) return null;
+        try {
+            String ip = InetAddress.getByName(host).getHostAddress();
+            return port == null ? ip : ip + ":" + port;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Finds the IPv4 address of the p2p group interface (the phone's gateway for clients). */
     private static String findGroupOwnerAddress() {
         try {
             for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
@@ -375,27 +346,22 @@ public class ShareService extends Service {
                 }
             }
         } catch (Exception ignored) {
+            // treated as "not ready yet"
         }
         return null;
     }
 
-    private void setState(String text) {
-        sState = text;
-        notifyUi();
-    }
-
-    private String summary() {
-        return sSsid.length() == 0 ? sState : "Connected clients: " + sClients;
-    }
-
-    private void notifyUi() {
+    private void setStatus(String text) {
+        sStatus = text;
         Intent i = new Intent(ACTION_STATUS);
         i.setPackage(getPackageName());
+        i.putExtra(EXTRA_STATUS, text);
+        i.putExtra(EXTRA_RUNNING, sRunning);
         sendBroadcast(i);
 
         if (sRunning) {
             ((NotificationManager) getSystemService(NOTIFICATION_SERVICE))
-                    .notify(NOTIFICATION_ID, buildNotification(summary()));
+                    .notify(NOTIFICATION_ID, buildNotification(text));
         }
     }
 
